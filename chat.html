@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Поддержка студентов</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172c3c;--muted:#506575;--line:#dce4e7;--accent:#006c61}
+body{margin:0;color:var(--ink);background:#f3f6f6;font:16px/1.5 "Segoe UI",Arial,sans-serif}
+main{max-width:1160px;margin:auto;padding:0 24px 24px}
+header,.row,form,.options{display:flex;align-items:center;gap:10px}
+header{min-height:92px;flex-wrap:wrap;padding:18px 0}
+h1,h2,p{margin:0}
+h1{flex:1;font-size:clamp(21px,3vw,28px);letter-spacing:-.8px}
+h2{font-size:17px}
+.logo{display:grid;place-items:center;background:var(--accent);color:white;border-radius:12px;width:38px;height:38px}
+.mode{font-size:13px;background:#d9eee8;color:#005048;padding:6px 12px;border-radius:20px;font-weight:600}
+.mode.demo{background:#fceac9;color:#7b4212}
+button,input{font:inherit;color:inherit;min-width:0}
+button{background:white;border:1px solid #ccdadb;padding:10px 15px;border-radius:11px;cursor:pointer;font-weight:600;font-size:14px}
+button:hover{border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.58;cursor:wait}
+button.primary{color:white;background:var(--accent);border-color:var(--accent)}
+.primary:hover{background:#005950}
+.grid{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(300px,1fr);gap:18px}
+article,aside{display:flex;flex-direction:column;background:white;border:1px solid var(--line);border-radius:20px;overflow:hidden;height:clamp(510px,calc(100dvh - 120px),735px)}
+.row{padding:16px 21px;border-bottom:1px solid var(--line);justify-content:space-between}
+small,#status{color:var(--muted);font-size:13px}
+#feed,#events{overflow:auto;flex:1;padding:21px;overflow-wrap:anywhere}
+#feed p{padding:13px 16px;white-space:pre-wrap;width:fit-content;max-width:92%;margin-bottom:14px;border-radius:15px 15px 15px 3px;background:#edf3f4}
+#feed .user{margin-left:auto;border-radius:15px 15px 3px 15px;background:var(--accent);color:white}
+#feed .error{background:#ffeee9;color:#822c19}
+.options{flex-wrap:wrap;padding:4px 21px 10px;gap:7px}
+.options button{font-size:13px;font-weight:500;padding:7px 11px}
+form{padding:5px 21px 20px}
+input{flex:1;border-radius:11px;border:1px solid #bfcfd0;padding:11px 13px;width:100%}
+:focus-visible{outline:3px solid #67bdb2;outline-offset:2px}
+#events{padding-top:15px}
+#events p{padding:8px 0;color:var(--muted);font-size:14px}
+#events h3{font-size:14px;margin:12px 0 0;color:var(--accent)}
+code{display:block;font:13px/1.65 Consolas,monospace;padding:7px 10px;margin:5px 0;background:#f2f6f6;border-radius:7px;white-space:pre-wrap}
+.metrics{display:flex;gap:28px;border-top:1px solid var(--line);padding:13px 21px}
+.metrics b{display:block;font-size:20px}
+[hidden]{display:none}
+@media(max-width:800px){
+main{padding:0 12px 18px}.grid{grid-template-columns:1fr;gap:12px}
+h1{flex-basis:75%}header{min-height:auto}article{height:clamp(435px,65dvh,615px)}
+aside{height:auto}#events{flex:auto;max-height:290px}
+#feed,.row{padding:14px}.options{padding:4px 12px 8px}form{padding:4px 12px 14px}
+}
+</style>
+<main>
+  <header>
+    <div class="logo"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m2 8 10-5 10 5-10 5zM6 10v7l6 3 6-3v-7M22 8v8"/></svg></div>
+    <h1>Поддержка студентов</h1>
+    <span class="mode" id="mode">__MODE__</span>
+    <button id="reset" title="Вернуть заказы в исходное состояние">Новый диалог</button>
+  </header>
+  <div class="grid">
+    <article>
+      <div class="row"><h2>Чат с агентом</h2><span id="status" role="status"></span></div>
+      <div id="feed" role="log" aria-live="polite"></div>
+      <div class="options" id="examples">
+        <button data-query="Хочу оформить возврат по заказу A-107. Мой email anna.belova@example.com">Анна · A-107</button>
+        <button data-query="Хочу оформить возврат по заказу A-111. Мой email petr.grishin@example.com">Пётр · A-111</button>
+        <button data-query="Что нужно для курса Docker и Kubernetes?">Курс Docker</button>
+      </div>
+      <div class="options" id="confirm" hidden>
+        <button class="primary" data-query="Да">Подтвердить</button>
+        <button data-query="Нет">Отменить</button>
+      </div>
+      <form><input id="message" aria-label="Сообщение" placeholder="Напиши вопрос…" autocomplete="off" maxlength="2000" required>
+        <button class="primary">Отправить</button></form>
+    </article>
+    <aside>
+      <div class="row"><h2>Шаги агента</h2><small>Последний ответ</small></div>
+      <div id="events"></div>
+      <div class="metrics">
+        <div><small>Время, с</small><b id="time">—</b></div>
+        <div><small>Токены</small><b id="tokens">—</b></div>
+      </div>
+    </aside>
+  </div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const demo = el('mode').textContent.includes('ДЕМО');
+el('mode').classList.toggle('demo',demo);
+let session = '__SESSION__', busy = false;
+function add(id, text, type='p', cls=''){
+  const node = document.createElement(type);
+  node.textContent = text;
+  node.className = cls;
+  el(id).append(node);
+  el(id).scrollTop = el(id).scrollHeight;
+}
+function showTrace(result){
+  el('events').replaceChildren();
+  for(const item of result.trace){
+    if(item.step) add('events','Шаг '+item.step,'h3');
+    else add('events',Object.entries(item).map(([key,val])=>key+' = '+(val ?? '—')).join('\n'),'code');
+  }
+  add('events','Результат · '+result.code,'h3');
+  el('time').textContent = result.seconds.toLocaleString('ru-RU');
+  el('tokens').textContent = result.tokens ?? '—';
+}
+async function request(text){
+  if(busy) return;
+  busy = true;
+  document.querySelectorAll('button,input').forEach(x=>x.disabled=true);
+  el('status').textContent = text ? 'Проверяю…' : 'Подготовка…';
+  if(text) {add('feed',text,'p','user'); el('message').value=''}
+  try{
+    const response = await fetch(text ? '/ask':'/reset',{
+      method:'POST', headers:{'Content-Type':'application/json','X-Session':session},
+      body:JSON.stringify({text})
+    });
+    if(!response.ok) throw Error();
+    const data = await response.json();
+    el('confirm').hidden = data.code!=='needs_confirmation';
+    el('examples').hidden = !el('confirm').hidden;
+    if(text){
+      add('feed',data.answer,'p',data.code==='api_error'?'error':'');
+      showTrace(data);
+    }else{
+      session = data.session;
+      el('feed').replaceChildren();
+      add('feed','Привет! Помогу найти заказ, оформить возврат или получить сертификат. Для заказа укажи email покупателя.');
+      el('events').replaceChildren();
+      add('events','Здесь появятся вызовы инструментов и результаты проверок.');
+      add('events','В примерах у Анны и Петра разные аккаунты. При смене покупателя начни новый диалог. Это восстановит учебную базу.');
+      el('time').textContent = el('tokens').textContent = '—';
+    }
+  }catch{
+    add('feed','Связь с чатом потеряна. Проверь сервер и обнови страницу. Учебная база будет восстановлена.','p','error');
+  }finally{
+    busy = false;
+    el('status').textContent = '';
+    document.querySelectorAll('button,input').forEach(x=>x.disabled=false);
+    el('message').focus({preventScroll:true});
+  }
+}
+el('reset').onclick=()=>request('');
+document.querySelectorAll('[data-query]').forEach(b=>b.onclick=()=>request(b.dataset.query));
+document.querySelector('form').onsubmit=e=>{
+  e.preventDefault();
+  const text=el('message').value.trim();
+  if(text) request(text);
+};
+request('');
+</script>
+</html>
