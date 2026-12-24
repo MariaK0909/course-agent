@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="648" viewBox="0 0 1200 648" role="img" aria-labelledby="title description" font-family="Arial, Helvetica, sans-serif">
+  <title id="title">Два независимых способа ответить на вопрос о возврате A-107</title>
+  <desc id="description">Direct получает данные до единственного вызова Qwen. В Loop модель запрашивает по одному инструменту и получает результат или подсказку. В каждом варианте Python проверяет решение. Оба варианта ждут отдельного согласия на возврат.</desc>
+  <defs>
+    <marker id="blue" markerWidth="8" markerHeight="8" refX="6.8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M1 1L7 4L1 7Z" fill="#466699"/>
+    </marker>
+    <marker id="teal" markerWidth="8" markerHeight="8" refX="6.8" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M1 1L7 4L1 7Z" fill="#116e62"/>
+    </marker>
+  </defs>
+
+  <g transform="translate(2 2)">
+    <rect width="584" height="644" rx="20" fill="#f3f6fc" stroke="#bfd0e6" stroke-width="2"/>
+    <path d="M0 20Q0 0 20 0H564Q584 0 584 20V87H0Z" fill="#26446e"/>
+    <text x="29" y="39" font-size="29" font-weight="bold" fill="#ffffff">Direct</text>
+    <text x="133" y="39" font-size="22" fill="#d2e3ff">V1 и V1.1</text>
+    <text x="555" y="38" text-anchor="end" font-size="19" font-family="monospace" fill="#e5eeff">baseline.py</text>
+    <text x="29" y="68" font-size="21" fill="#e9f1ff">Прямой вызов модели</text>
+    <g text-anchor="middle" fill="#152e4e">
+      <text x="292" y="129" font-size="23" font-weight="bold">Вопрос о возврате A-107</text>
+      <rect x="73" y="168" width="438" height="84" rx="12" fill="white" stroke="#a9bfdc" stroke-width="2"/>
+      <text x="292" y="203" font-size="23" font-weight="bold">Python собирает данные</text>
+      <text x="292" y="232" font-size="21">Заказ и раздел правил</text>
+      <rect x="73" y="289" width="438" height="84" rx="12" fill="#dce9ff" stroke="#5074aa" stroke-width="2"/>
+      <text x="292" y="324" font-size="23" font-weight="bold">Qwen выбирает решение</text>
+      <text x="292" y="353" font-size="21">Один вызов модели</text>
+      <rect x="73" y="410" width="438" height="84" rx="12" fill="white" stroke="#a9bfdc" stroke-width="2"/>
+      <text x="292" y="445" font-size="23" font-weight="bold">Python проверяет решение</text>
+      <text x="292" y="474" font-size="21">Сверяет условия и сумму</text>
+      <rect x="73" y="542" width="438" height="80" rx="12" fill="#26446e"/>
+      <text x="292" y="575" font-size="23" font-weight="bold" fill="white">Вернуть 7 920 ₽?</text>
+      <text x="292" y="604" font-size="21" fill="#eef4ff">Ожидание подтверждения</text>
+    </g>
+    <g fill="none" stroke="#466699" stroke-width="3" marker-end="url(#blue)">
+      <path d="M292 138V163"/>
+      <path d="M292 253V284"/>
+      <path d="M292 374V405"/>
+      <path d="M292 495V537"/>
+    </g>
+  </g>
+
+  <g transform="translate(614 2)">
+    <rect width="584" height="644" rx="20" fill="#eff9f6" stroke="#acd4ca" stroke-width="2"/>
+    <path d="M0 20Q0 0 20 0H564Q584 0 584 20V87H0Z" fill="#116459"/>
+    <text x="29" y="39" font-size="29" font-weight="bold" fill="#ffffff">Loop</text>
+    <text x="119" y="39" font-size="22" fill="#b9efe1">V2</text>
+    <text x="555" y="38" text-anchor="end" font-size="19" font-family="monospace" fill="#e1fff6">agent.py</text>
+    <text x="29" y="68" font-size="21" fill="#e5fff7">Собственный агентный цикл</text>
+    <g text-anchor="middle" fill="#103f38">
+      <text x="292" y="129" font-size="23" font-weight="bold">Вопрос о возврате A-107</text>
+      <rect x="84" y="168" width="416" height="84" rx="12" fill="#d0f1e7" stroke="#258676" stroke-width="2"/>
+      <text x="292" y="203" font-size="23" font-weight="bold">Qwen выбирает шаг</text>
+      <text x="292" y="232" font-size="21">Запрос данных или решение</text>
+      <text x="167" y="306" font-size="20" font-weight="bold">Нужны данные</text>
+      <text x="417" y="306" font-size="20" font-weight="bold">Есть решение</text>
+      <rect x="62" y="348" width="210" height="114" rx="12" fill="white" stroke="#90c6b8" stroke-width="2"/>
+      <text x="167" y="385" font-size="22" font-weight="bold">Python</text>
+      <text x="167" y="412" font-size="21">вызывает</text>
+      <text x="167" y="439" font-size="21">инструмент</text>
+      <rect x="312" y="348" width="210" height="114" rx="12" fill="white" stroke="#90c6b8" stroke-width="2"/>
+      <text x="417" y="385" font-size="22" font-weight="bold">Python</text>
+      <text x="417" y="412" font-size="21">проверяет</text>
+      <text x="417" y="439" font-size="21">решение</text>
+      <text transform="translate(24 308) rotate(-90)" font-size="19" fill="#116459">Результат</text>
+      <text transform="translate(574 308) rotate(-90)" font-size="19" fill="#116459">Нужны факты</text>
+      <text x="415" y="525" font-size="20" fill="#116459">Всё проверено</text>
+      <rect x="73" y="542" width="438" height="80" rx="12" fill="#116459"/>
+      <text x="292" y="575" font-size="23" font-weight="bold" fill="white">Вернуть 7 920 ₽?</text>
+      <text x="292" y="604" font-size="21" fill="#eefffa">Ожидание подтверждения</text>
+    </g>
+    <g fill="none" stroke="#116e62" stroke-width="3" marker-end="url(#teal)">
+      <path d="M292 138V163"/>
+      <path d="M167 253V282 M167 316V343"/>
+      <path d="M417 253V282 M417 316V343"/>
+      <path d="M61 405H51Q36 405 36 390V225Q36 210 51 210H79"/>
+      <path d="M523 405H533Q548 405 548 390V225Q548 210 533 210H505" stroke-dasharray="7 5"/>
+      <path d="M417 463V478Q417 493 402 493H307Q292 493 292 508V537"/>
+    </g>
+  </g>
+</svg>
