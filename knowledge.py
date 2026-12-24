@@ -57,3 +57,24 @@ def search(query: str, limit: int = 2) -> list[dict]:
             hits.append((score, {"source": source, "title": title, "text": text}))
     hits.sort(key=lambda pair: pair[0], reverse=True)
     return [doc for _, doc in hits[:max(0, limit)]]
+
+
+def expand(query):
+    """Сопоставляем бытовые формулировки с терминами документов."""
+    text = query.casefold()
+    if "обратно" in text and any(k in text for k in ("средств","зачисл","платеж","сумм")):
+        query += " возврат на карту"
+    if any(k in text for k in ("пересмотр","посмотреть снова","ещё раз посмотреть")) and any(
+            k in text for k in ("урок","видео","заняти")):
+        query += " записи лекций"
+    return query
+
+
+def retrieve(query):
+    """Для сравнения двух программ курса оставляем два источника, для одного вопроса один."""
+    query = EMAIL_TAG.sub(" ",query)
+    n = 2 if re.search(r"сравн|отлич|разниц|между|цены|оба курса",query,re.I) else 1
+    return search(expand(query),n)
+
+
+EMAIL_TAG = re.compile(r"<email>|(?<!\w)[aа]-\d+\b",re.I)

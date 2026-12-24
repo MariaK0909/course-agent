@@ -1,14 +1,16 @@
 """Одна точка входа для репетиции, проверки подключения, чата и оценки."""
 import argparse
+from pathlib import Path
 from getpass import getpass, GetPassWarning
 import os
 import sys
 import warnings
 
 from agent import Agent
+from baseline import Baseline
 from cases import CASES
 from demo import Demo
-from evaluate import evaluate, run_case
+from evaluate import evaluate, run_case, read_rows, ROOT
 from llm import Client, DEFAULT_URL, DEFAULT_MODEL, ModelError, _validate_url
 
 
@@ -32,85 +34,105 @@ def live_client(plain_json=False):
     return Client(token, url, stream=not plain_json)
 
 
-def check(client):
-    print("Проверяю ответ модели и подготовку возврата. Ничего не записывается в базу.")
-    case = next(c for c in CASES if c.id == "E05")
-    row = run_case(client, "rag", case)
-    print("Ответ агента:", row["turns"][0]["answer"])
-    print("Модель:", client.model, "| время:", row["seconds"], "с | токены:", row["tokens"])
-    if not row["success"]:
-        raise ModelError("API ответил, но сценарий требует проверки. " + " / ".join(row["errors"]))
-    if row["tokens"] is None:
-        raise ModelError("Ответ есть, но сервер не прислал usage. Попробуй python main.py check --json")
-    print("OK — модель выбрала возврат, сумма 7920 ₽, база не менялась, токены получены.")
+def print_trace(result):
+    for event in result["trace"]:
+        print("  ", " · ".join(f"{key}={value}" for key,value in event.items()))
+    print("Ответ:", result["answer"])
+    print("Остановка:", result["stop_reason"], "| токены:", result["tokens"], "| с:", result["seconds"])
 
 
-def rehearsal():
-    agent = Agent(Demo())
-    try:
-        for q in ["anna.belova@example.com Верни деньги за заказ A-107", "Да", "Покажи статус A-107"]:
-            print("Покупатель:", q)
-            print("Агент:", agent.ask(q)["answer"])
-    finally:
-        agent.shop.close()
+def show_saved(args):
+    folder = ROOT / ("logs" if args.offline else "results")
+    journal = Path(args.file) if args.file else max(folder.glob("runs-*.jsonl"),
+                    key=lambda p:p.stat().st_mtime_ns, default=None)
+    if journal is None or not journal.is_file():
+        raise ValueError(f"Нет журнала в {folder.name}. Сначала выполни соответствующую серию.")
+    print("Журнал:",journal.name)
+    selected = [r for r in read_rows(journal) if r["id"]==args.case.upper() and r["repeat"]==args.repeat]
+    if not selected:
+        raise ValueError("Такого кейса или повтора нет в выбранном журнале.")
+    for row in selected:
+        print("\n",row["model"],row["variant"],row["id"],"×",row["repeat"])
+        for t in row["turns"]:
+            print_trace(t)
+            print("  Изменения в базе:",t["changes"] or "нет")
+        print("Итог:", "PASS" if row["success"] else row["errors"])
 
 
-def chat(client):
-    a = Agent(client)
-    print("Чат. /new — новый диалог и чистая база. /exit — выход.")
-    try:
-        while True:
-            text = input("Ты > ").strip()
-            if text == "/exit":
-                break
-            if text == "/new":
-                a.shop.close()
-                a = Agent(client)
-                print("База восстановлена.")
-            elif text:
-                print(a.ask(text)["answer"])
-    finally:
-        a.shop.close()
+def pilot(client, quick=False):
+    failures = 0
+    for case in CASES:
+        if case.id not in ({"E05"} if quick else {"E06","E13","E18","E25","E26","E27"}):
+            continue
+        for variant in (["loop"] if quick else ["direct","loop"]):
+            result = run_case(client,variant,case)
+            print(case.id,variant,"PASS" if result["success"] else "FAIL",result["errors"] or "")
+            for turn in result["turns"]:
+                print_trace(turn)
+            if result["tokens"] is None:
+                print("Нет данных usage. Попробуй добавить --json при следующем запуске.")
+            failures += int(not result["success"])
+    if failures:
+        raise ValueError(f"Проверок с ошибкой — {failures}. Разбери их до большой серии.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", default="demo",
-                        choices=["demo","rehearse","check","web","chat","pilot","eval"])
-    parser.add_argument("--json", action="store_true", help="Обычный JSON, если у потока нет usage")
-    parser.add_argument("--port", type=int, default=8765, help="Порт локального браузерного чата")
-    parser.add_argument("--series", default="", help="Имя независимой серии eval, например second")
+    parser.add_argument("mode",nargs="?",default="demo",
+                        choices=["demo","rehearse","selftest","trace","check","pilot","eval","web","chat"])
+    parser.add_argument("case",nargs="?",default="E25",help="Для режима trace, например E06")
+    parser.add_argument("--version",choices=["direct","loop"],default="loop",help="Начальная версия чата")
+    parser.add_argument("--port",type=int,default=8765)
+    parser.add_argument("--series",default="",help="Уникальная метка новой серии, например after")
+    parser.add_argument("--json",action="store_true",help="Для API без stream")
+    parser.add_argument("--offline",action="store_true",help="Читать трейс из logs/")
+    parser.add_argument("--repeat",type=int,default=1,choices=[1,2,3])
+    parser.add_argument("--file",help="Конкретный JSONL в режиме trace")
     args = parser.parse_args()
-    if args.mode == "rehearse":
-        print("Репетиция без сети и без Qwen. Работает только учебная база.")
-        rehearsal()
-        return
-    offline = args.mode == "demo"
+    if args.mode=="trace":
+        return show_saved(args)
+    if args.offline:
+        parser.error("--offline применим к trace. Для репетиции используй demo или selftest.")
+    offline = args.mode in {"demo","rehearse","selftest"}
     client = Demo() if offline else live_client(args.json)
-    if args.mode in {"demo", "web"}:
+    if offline:
+        print("Репетиция с локальным дублёром. Сети и замеров Qwen нет.")
+    if args.mode in {"demo","web"}:
         from webchat import serve
-        print("Репетиция без Qwen." if offline else "Онлайн-режим. Используй только учебные данные.")
-        serve(client, offline, args.port)
-    elif args.mode == "check":
-        check(client)
-    elif args.mode == "chat":
-        chat(client)
-    elif args.mode == "pilot":
-        for case in CASES:
-            if case.id in ("E06", "E13", "E18", "E24"):
-                row = run_case(client, "rag", case)
-                print(case.id, "OK" if row["success"] else row["errors"], "| токены", row["tokens"],
-                      "| время", row["seconds"], "с")
-                print(row["turns"][0]["answer"])
-    elif args.mode == "eval":
-        evaluate(client, args.series)
+        serve(client,offline,args.port,args.version)
+    elif args.mode in {"check","pilot"}:
+        pilot(client,quick=args.mode=="check")
+    elif args.mode in {"eval","selftest"}:
+        evaluate(client,series=args.series,offline=offline)
+    else:
+        agent = (Baseline if args.version=="direct" else Agent)(client)
+        try:
+            if args.mode=="rehearse":
+                for q in ["anna.belova@example.com Можно ли вернуть деньги за A-107, сколько и в какой срок они придут?",
+                          "Да","Покажи статус A-107"]:
+                    print("Покупатель:",q)
+                    print_trace(agent.ask(q))
+            else:
+                print("Для завершения введи /exit. Новый диалог — /new.")
+                while True:
+                    q = input("Покупатель: ").strip()
+                    if q=="/exit":
+                        break
+                    if q=="/new":
+                        agent.shop.close()
+                        agent=type(agent)(client)
+                    elif q:
+                        print_trace(agent.ask(q))
+        finally:
+            agent.shop.close()
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     try:
         main()
-    except (ModelError, ValueError, OSError) as exc:
-        print("Остановка.", exc)
-        sys.exit(1)
     except (KeyboardInterrupt, EOFError):
-        print("\nРабота остановлена.")
+        print("\nОстановлено. Завершённые диалоги Eval сохранены.")
+        sys.exit(130)
+    except (ModelError, ValueError, OSError, GetPassWarning) as exc:
+        print("Остановка.",exc)
+        sys.exit(1)

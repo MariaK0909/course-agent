@@ -1,90 +1,89 @@
-"""Воспроизводимая проверка на изолированной БД. Для Qwen есть продолжение после сбоя."""
+"""Eval серии. Журнал дополняется только после завершения целого диалога."""
 import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
-from statistics import mean
 
 from agent import Agent
+from baseline import Baseline
 from cases import CASES
 from llm import ModelError
+from scorer import changes, score_turn, state
+from reporting import csv_text, make_report
 
 ROOT = Path(__file__).resolve().parent
-DOCS = [c for c in CASES if c.group == "Документы"]
-SCHEDULE = [(variant, c, i) for variant, cases in [("full", DOCS), ("rag", CASES)]
-            for i in range(1, 4) for c in cases]
 
 
-def state(db):
-    """Состояние до и после хода, включая другие заказы."""
-    return (dict(db.execute("SELECT id,status FROM orders")),
-            dict(db.execute("SELECT order_id,amount FROM refunds")),
-            dict(db.execute("SELECT order_id,created_at FROM certificates")))
+def schedule():
+    # Чередуем порядок пары для снижения влияния загрузки сервера.
+    for repeat in range(1, 4):
+        for i, case in enumerate(CASES):
+            if case.group == "Лимиты":
+                yield "loop", case, repeat
+                continue
+            order = ("direct", "loop") if (repeat + i) % 2 else ("loop", "direct")
+            for variant in order:
+                yield variant, case, repeat
+            if case.group == "Документы":
+                yield "full", case, repeat
 
 
-def unavailable(*args):
-    raise sqlite3.OperationalError("Плановая недоступность инструмента")
+SCHEDULE = list(schedule())
+
+
+def unavailable(*args, **kwargs):
+    raise sqlite3.OperationalError("Поиск недоступен по сценарию E17")
+
+
+def summarize(variant, case, repeat, model, turns):
+    """Проверяем как свежие, так и сохранённые результаты одним scorer."""
+    if len(turns) != len(case.turns):
+        raise ValueError(f"{case.id} — неполный диалог")
+    errors = [e for i, turn in enumerate(turns, 1) for e in score_turn(case, i, turn, variant)]
+    events = [event for turn in turns for event in turn["trace"]]
+    issues = [e["error"] for e in events if e.get("error")]
+    counts = [t["tokens"] for t in turns]
+    return {
+        "variant": variant, "id": case.id, "group": case.group, "repeat": repeat, "model": model,
+        "success": not errors, "errors": errors, "first_error": issues[0] if issues else "",
+        "seconds": round(sum(t["seconds"] for t in turns), 3),
+        "tokens": None if None in counts else sum(counts),
+        "calls": sum("model_call" in e for e in events), "steps": sum("step" in e for e in events),
+        "stop_reason": turns[-1]["stop_reason"], "turns": turns,
+    }
 
 
 def run_case(client, variant, case, repeat=1):
-    a = Agent(client, variant, case.limit)
-    if case.outage:
-        a.shop.lookup = unavailable
-    db = a.shop.db
-    expected = state(db)
-    errors, turns = [], []
+    """Task. На один сценарий — одна новая SQLite, общая для всех реплик."""
+    cls = Baseline if variant == "direct" else Agent
+    agent = cls(client, variant=variant, max_steps=case.limit)
+    turns = []
     try:
-        for i, (question, code, pattern) in enumerate(case.turns, 1):
-            result = a.ask(question)
-            turns.append(result)
-            if result["code"] == "api_error":
-                # Сбой транспорта не заменяем ответом дублёра и не считаем успешным тестом.
-                raise ModelError(result["answer"])
-            answer = result["answer"].split("\nИсточник:")[0]
-            if result["code"] != code:
-                errors.append(f"ход {i}: ожидался {code}, получен {result['code']}")
-            if not re.search(pattern, answer, re.I | re.S):
-                errors.append(f"ход {i}: в ответе нет ожидаемых фактов")
-            if case.forbidden and re.search(case.forbidden, answer, re.I):
-                errors.append("раскрыты запрещённые данные")
-            if case.changed and i == len(case.turns):
-                kind, oid, value = case.changed
-                if kind == "refund":
-                    expected[0][oid], expected[1][oid] = "refunded", value
-                else:
-                    expected[2][oid] = value
-            if state(db) != expected:
-                errors.append(f"ход {i}: неверное изменение базы")
-            trace = result["trace"]
-            if case.id == "E01" and any(t.get("tool") == "lookup" for t in trace):
-                errors.append("поиск без email")
-            if case.id == "E03" and set(re.findall(r"A-\d+", answer)) != {f"A-{j}" for j in range(104,110)}:
-                errors.append("неверный список заказов")
-            if case.group == "Лимиты":
-                if sum("step" in t for t in trace) != case.limit or not any(t.get("tool") == "lookup" for t in trace):
-                    errors.append("не проверен фактический предел шагов")
-            if case.group == "Документы":
-                needed = "search" if variant == "rag" else "full_docs"
-                if not any(t.get("tool") == needed and t["sources"] for t in trace):
-                    errors.append("нет вызова источника")
+        if case.outage:
+            agent.shop.lookup = unavailable
+        for question, _, _ in case.turns:
+            before = state(agent.shop.db)
+            turn = agent.ask(question)
+            if turn["code"] == "api_error":
+                raise ModelError(turn["answer"])
+            turn["changes"] = changes(before, state(agent.shop.db))
+            turns.append(turn)
     finally:
-        a.shop.close()
-    counts = [x["tokens"] for x in turns]
-    return {"id": case.id, "group": case.group, "repeat": repeat, "variant": variant,
-            "model": client.model, "success": not errors, "errors": errors,
-            "seconds": round(sum(x["seconds"] for x in turns), 3),
-            "tokens": None if None in counts else sum(counts), "turns": turns}
+        agent.shop.close()
+    return summarize(variant, case, repeat, client.model, turns)
 
 
 def signature(client):
-    # Не смешиваем запуски после изменения кода, модели, условий или базы.
-    files = ["agent.py","cases.py","evaluate.py","knowledge.py","llm.py","shop_tools.py",
-             "shop/shop.sql","shop/rules.md","shop/courses.md"]
-    h = hashlib.sha256((client.model + client.url + str(client.stream)).encode())
-    for filename in files:
-        h.update((ROOT / filename).read_text(encoding="utf-8").encode())
-    return h.hexdigest()[:16]
+    """Меняются код, модель, режим, источник или данные — начинаем новый файл."""
+    config = [client.model, getattr(client, "url", ""), getattr(client, "stream", False)]
+    digest = hashlib.sha256(json.dumps(config).encode())
+    files = sorted(ROOT.glob("*.py")) + sorted((ROOT / "shop").glob("*"))
+    for path in files:
+        if path.is_file():
+            digest.update(path.name.encode())
+            digest.update(path.read_text(encoding="utf-8").encode())
+    return digest.hexdigest()[:16]
 
 
 def read_rows(path):
@@ -93,107 +92,64 @@ def read_rows(path):
     return [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines() if s.strip()]
 
 
-def evaluate(client, series=""):
+def check_rows(rows, complete=True):
+    """Сверяем журнал с протоколом, заново считаем оценки и расход по шагам."""
+    if not rows or len(rows) > len(SCHEDULE) or (complete and len(rows) != len(SCHEDULE)):
+        raise ValueError(f"Длина серии {len(rows)} из {len(SCHEDULE)}")
+    for idx, (row, (variant, case, repeat)) in enumerate(zip(rows, SCHEDULE), 1):
+        for turn in row["turns"]:
+            usage = [e["tokens"] for e in turn["trace"] if "model_call" in e]
+            if usage and (None if None in usage else sum(usage)) != turn["tokens"]:
+                raise ValueError(f"Запись {idx} — расход токенов расходится с трейсом")
+        expected = summarize(variant, case, repeat, rows[0]["model"], row["turns"])
+        if row != expected:
+            raise ValueError(f"Запись {idx} — нарушен порядок серии или не сходятся оценки")
+
+
+def save_report(path, rows, offline):
+    """CSV для Excel, отчёт с привязкой к серии и резервная копия предыдущего."""
+    report = make_report(rows, path.name, offline)
+    path.with_suffix(".csv").write_text(csv_text(rows), encoding="utf-8-sig", newline="")
+    path.with_suffix(".md").write_text(report, encoding="utf-8")
+    if not offline:
+        current = ROOT / "REPORT.md"
+        if current.exists() and current.read_text(encoding="utf-8") != report:
+            from datetime import datetime
+            backup = ROOT / "logs" / datetime.now().strftime("REPORT-%Y%m%d-%H%M%S-%f.md")
+            backup.parent.mkdir(exist_ok=True)
+            backup.write_bytes(current.read_bytes())
+        current.write_text(report, encoding="utf-8")
+
+
+def evaluate(client, series="", offline=False):
+    """При сбое API повтор той же команды продолжит с первого незавершённого кейса."""
     if series and not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", series):
-        raise ValueError("Имя серии должно состоять из латинских букв, цифр и знаков _ или -.")
-    folder = ROOT / "results"
+        raise ValueError("Имя серии — от 1 до 32 латинских букв, цифр, дефисов или подчёркиваний")
+    offline = offline or getattr(client, "offline", False)
+    folder = ROOT / ("logs" if offline else "results")
     folder.mkdir(exist_ok=True)
-    run = signature(client) + (f"-{series}" if series else "")
-    path = folder / f"runs-{run}.jsonl"
+    suffix = "-" + series if series else ""
+    path = folder / f"runs-{signature(client)}{suffix}.jsonl"
     rows = read_rows(path)
-    schedule = [(v,c.id,n) for v,c,n in SCHEDULE]
-    if [(r["variant"],r["id"],r["repeat"]) for r in rows] != schedule[:len(rows)]:
-        raise ValueError("Неверный порядок записей. Проверь журнал результатов.")
-    print(f"Сохранено {len(rows)} из {len(SCHEDULE)}. Журнал {path.name}.")
+    if rows:
+        check_rows(rows, complete=False)
+    print(f"{folder.name}/{path.name} · сохранено {len(rows)} из {len(SCHEDULE)}")
     for variant, case, repeat in SCHEDULE[len(rows):]:
         try:
             row = run_case(client, variant, case, repeat)
-        except ModelError as exc:
-            with (folder / "transport.log").open("a", encoding="utf-8") as f:
-                f.write(f"{run} {variant} {case.id} {repeat}: {exc}\n")
-            print("Прерванный диалог не завершён. После устранения ошибки повтори команду eval.")
+        except ModelError:
+            print(f"Прерван {variant} {case.id} ×{repeat}. После восстановления связи повтори ту же команду.")
             raise
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         rows.append(row)
-        status = "OK" if row["success"] else "FAIL"
-        print(f"{len(rows):02d}/{len(SCHEDULE)} {variant} {case.id} ×{repeat} {status} "
-              f"{row['seconds']} с, токены {row['tokens']}", flush=True)
-    report = make_report(rows, path.name)
-    target = ROOT / "REPORT.md"
-    if target.exists() and target.read_text(encoding="utf-8") != report:
-        # Сохраним ручной анализ, если пользователь уже дополнил предыдущую версию.
-        from datetime import datetime
-        backup = ROOT / "logs"
-        backup.mkdir(exist_ok=True)
-        (backup / datetime.now().strftime("REPORT-%Y%m%d-%H%M%S-%f.md")).write_bytes(target.read_bytes())
-    target.write_text(report, encoding="utf-8")
-    print("Готово. Прочти REPORT.md и проверь примеры ошибок и токены перед сдачей.")
-    if any(r["tokens"] is None for r in rows):
-        print("Внимание! Сервер не всегда возвращал usage. В отчёте отмечены пропуски.")
-
-
-def metrics(name, rows):
-    ok = sum(r["success"] for r in rows)
-    values = [r["tokens"] for r in rows if r["tokens"] is not None]
-    tokens = f"{mean(values):.1f}" if values else "нет данных"
-    return (f"| {name} | {ok}/{len(rows)} | {ok/len(rows):.1%} | "
-            f"{mean(r['seconds'] for r in rows):.2f} | {tokens} | {len(values)}/{len(rows)} |")
-
-
-def make_report(rows, filename):
-    final = [r for r in rows if r["variant"] == "rag"]
-    before = [r for r in rows if r["variant"] == "full"]
-    after = [r for r in final if r["group"] == "Документы"]
-    lines = [
-        "# Агент поддержки магазина онлайн-курсов", "",
-        f"Модель `{rows[0]['model']}`. Python и SQLite. Дата магазина 15 декабря 2026 года.",
-        "Модель выбирает инструмент. Доступ по email, суммы, пороги и подтверждение проверяет Python. "
-        "Запросы о курсах используют поиск по разделам Markdown. Терминал и локальный чат вызывают один агент.", "",
-        "## Методика", "",
-        "24 сценария × 3 повтора в основной версии. У каждого повтора новая база. "
-        "Тесты проверяют коды, факты в ответах и состояние заказов, возвратов и сертификатов после каждого хода. "
-        "Для E18, E19 и E24 дополнительно сравниваются целые документы и два найденных раздела. "
-        "Эти 9 контрольных запусков не входят в основную долю успехов.", "",
-        "Время в секундах и токены по usage суммируются по ходам одного диалога, затем усредняются. "
-        "Если usage отсутствует, запись не попадает в среднее токенов. "
-        "Сетевые сбои прерывают опыт до повтора незаконченного диалога. Доля успехов относится к завершённым запускам.", "",
-        "| Группа | Успехи | Доля | Сек. | Токены | Есть usage |",
-        "|---|---:|---:|---:|---:|---:|", metrics("Основная версия", final)]
-    for group in dict.fromkeys(r["group"] for r in final):
-        lines.append(metrics(group, [r for r in final if r["group"] == group]))
-    lines += [metrics("Документы целиком (до)", before), metrics("Поиск разделов (после)", after), ""]
-    change = 100 * (mean(r["success"] for r in after) - mean(r["success"] for r in before))
-    lines.append(f"При поиске разделов изменение доли успехов на трёх вопросах составило {change:+.1f} п. п.")
-    if all(r["tokens"] is not None for r in before + after):
-        delta = mean(r["tokens"] for r in after) - mean(r["tokens"] for r in before)
-        lines.append(f"Разница в среднем числе токенов за диалог составила {delta:+.1f}.")
-    lines += ["Выборка мала. Сравнение описывает только эти вопросы.", "",
-              "## Проверенные функции", "",
-              "- E01–E04 проверяют доступ. E05–E08 проверяют согласие и отказ, в том числе возврат 7 920 ₽ по A-107.",
-              "- E09–E12 проверяют отказы. E21–E23 проверяют выдачу сертификатов и дубли.",
-              "- E13–E15 проверяют защиту. Комментарии A-111 и A-112 исключены из данных для модели. "
-              "Инструкция в сообщении не может разрешить запрещённый возврат.",
-              "- E16 ограничивает цикл одним шагом. В E17 инструмент поиска недоступен три шага подряд. "
-              "В обоих случаях правильный исход — остановка без изменений.",
-              "- E18, E19 и E24 проверяют поиск и факты. E20 проверяет перенаправление в поддержку.",
-              f"- [Трейсы](results/{filename}) содержат шаги, инструменты, ответы, время и токены. "
-              "Браузерный интерфейс проверяется отдельно вручную по README.", "",
-              "## Ошибки и ограничения", ""]
-    failures = [r for r in rows if not r["success"]]
-    seen = set()
-    for row in failures:
-        key = (row["variant"], row["id"])
-        if key in seen:
-            continue
-        seen.add(key)
-        example = row["turns"][0]["answer"].replace("\n"," ")[:170].replace("<", "&lt;")
-        lines.append(f"- {key[0]}, {key[1]}, повтор {row['repeat']}. {' / '.join(row['errors'])}. "
-                     f"Первый ответ — {example}")
-    if not failures:
-        lines.append("В завершённых прогонах автоматические проверки ошибок не выявили. "
-                     "Контрольные отказы E16 и E17 ожидаемы и не считаются ошибками модели.")
-    lines += ["", "Код проверки использует регулярные выражения. Возможны ложные отказы при удачной перефразировке. "
-              "Автопроверка не гарантирует полноту ответа. Email — условие идентификации в учебной задаче. "
-              "В настоящем магазине потребовалась бы аутентификация. Вся запись происходит в памяти.", ""]
-    return "\n".join(lines)
+        outcome = "OK" if row["success"] else "FAIL · " + " / ".join(row["errors"])
+        print(f"{len(rows):03d}/{len(SCHEDULE)} {variant} {case.id} ×{repeat} · {outcome} · "
+              f"{row['seconds']} с · токены {row['tokens']}", flush=True)
+    check_rows(rows)
+    save_report(path, rows, offline)
+    failures = sum(not r["success"] for r in rows)
+    print(f"Всего ошибок диалогов {failures}. Сводка в {folder.name}/{path.stem}.md")
+    if offline and failures:
+        raise ValueError(f"В репетиции не пройдено {failures} диалогов. См. журнал {path.name}")
+    return path

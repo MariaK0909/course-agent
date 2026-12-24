@@ -15,3 +15,7 @@ logs/
 *.zip
 results/*.tmp
 results/*demo*
+*.env
+*.pem
+*.pfx
+.DS_Store
