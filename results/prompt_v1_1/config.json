@@ -1,0 +1,11 @@
+{
+  "source": "runs-821b854cb69f7742.jsonl",
+  "model": "qwen3.6-27b",
+  "stream": true,
+  "original_prompt_sha256": "758f8f60b5d208d567a4eca1689102b3f7c4f5ab4e5c06816be19fafee8eb9cf",
+  "new_prompt_sha256": "aa8b451821415badb5f8ed81c7180770f737f1dd54f27133b5cdd00b01fc4b58",
+  "runner_sha256": "a13fe227426d9712fe790c882b1aed6871a728366b47f88d0e940f96f950589d",
+  "rows": 75,
+  "endpoint_sha256": "bc7165ff7ba5e954317bf1bed2efb7540a65fa6417563bca3b041dddfa5d7b9b",
+  "same_endpoint_as_first": true
+}

@@ -1,65 +1,33 @@
-"""Проверить список источников и две перефразировки без запросов к модели."""
-from pathlib import Path
-
+"""Два изменения поиска. Сравнение на фиксированной выборке без вызовов Qwen."""
 from cases import CASES
-from evaluate import read_rows
-from knowledge import search
+from knowledge import search, retrieve
 
-LOG = Path(__file__).resolve().parent / "results" / "runs-d5f23664f7bdd299.jsonl"
-TARGETS = {
-    "E18": "rules.md / Возврат",
-    "E19": "courses.md / Docker и Kubernetes",
-    "E24": "courses.md / Как устроены курсы",
-}
-EXTRA = [
-    ("Сколько ждать зачисления средств обратно?", TARGETS["E18"]),
-    ("Смогу ли я пересмотреть уроки, когда учёба закончится?", TARGETS["E24"]),
+REFUND = "rules.md / Возврат"
+RECORDS = "courses.md / Как устроены курсы"
+DOCKER = "courses.md / Docker и Kubernetes"
+EXPECTED = {"E18":REFUND,"E19":DOCKER,"E24":RECORDS}
+QUERIES = [(case.id,case.turns[0][0],EXPECTED[case.id]) for case in CASES if case.id in EXPECTED]
+QUERIES += [
+    ("P1","Сколько ждать зачисления средств обратно?", REFUND),
+    ("P2","Смогу ли я пересмотреть уроки, когда учёба закончится?", RECORDS),
+    ("P3","В какой срок банк зачислит средства обратно?", REFUND),
+    ("P4","Хочу пересмотреть видео по завершении обучения. Долго ли можно?", RECORDS),
 ]
 
 
-def expand(text):
-    """Исследовательский вариант, не меняет основного агента."""
-    words = text.lower()
-    if "зачислен" in words and "обратно" in words:
-        text += " возврат на карту"
-    if "пересмотр" in words and "урок" in words:
-        text += " записи лекций"
-    return text
+def measure(fn):
+    hits, extra = 0, 0
+    for name,q,expected in QUERIES:
+        sources = [d["source"] + " / " + d["title"] for d in fn(q)]
+        print(name, "PASS" if expected in sources else "FAIL", sources)
+        hits += int(expected in sources)
+        extra += sum(r!=expected for r in sources)
+    return hits,extra
 
 
-def refs(query, limit=2):
-    return [doc["source"] + " / " + doc["title"] for doc in search(query, limit)]
-
-
-def main():
-    questions = {c.id: c.turns[0][0] for c in CASES if c.id in TARGETS}
-    rows = [r for r in read_rows(LOG) if r["id"] in TARGETS and r["variant"] == "rag"]
-    if sorted((r["id"], r["repeat"]) for r in rows) != [
-            (key, i) for key in sorted(TARGETS) for i in (1, 2, 3)]:
-        raise ValueError("Нужны три повтора E18, E19 и E24 из исходного журнала.")
-    first = extra = 0
-    for row in rows:
-        key = row["id"]
-        sources = next(e["sources"] for e in row["turns"][0]["trace"] if e.get("tool") == "search")
-        if sources != refs(questions[key]):
-            raise ValueError(f"{key}. Источники расходятся с журналом.")
-        first += sources[:1] == [TARGETS[key]]
-        extra += any(s != TARGETS[key] for s in sources)
-    print(f"Нужный раздел первый в {first}/9 ответах. Лишние ссылки есть в {extra}/9.")
-    base = [(text, TARGETS[key]) for key, text in questions.items()]
-    one = sum(refs(text, 1) == [target] for text, target in base)
-    print(f"С одним разделом нужный источник сохранился для {one}/3 разных вопросов.")
-    before = after = 0
-    for text, target in base + EXTRA:
-        old = target in refs(text)
-        new = target in refs(expand(text))
-        before += old
-        after += new
-        print(f"{int(old)} -> {int(new)}  {text}")
-    print(f"Нужный раздел в первых двух. До расширения {before}/5, после {after}/5.")
-    if (first, extra, one, before, after) != (9, 6, 3, 3, 5):
-        raise ValueError("Результат отличается от приведённого в ANALYSIS.md.")
-
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":
+    print("Только локальный поиск. По одному эталону на вопрос. Генерация не оценивается.")
+    for label, fn in [("До",search),("После",retrieve)]:
+        print(label)
+        found,extra=measure(fn)
+        print(f"Попадания {found}/{len(QUERIES)}, дополнительных ссылок {extra}.")

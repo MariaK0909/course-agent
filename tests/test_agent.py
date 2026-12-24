@@ -1,165 +1,120 @@
-"""Проверки агента без сети. Подменяем только ответы модели и заданные сбои."""
-import sqlite3
+"""Инварианты обеих версий. Script задаёт ответы модели независимо от реализаций."""
+import copy
 import unittest
-from unittest.mock import patch
 
 from agent import Agent
-from llm import ModelError
+from baseline import Baseline
+from demo import Demo
+from harness import parse, Problem
+from cases import ANNA
+from knowledge import retrieve
 
-
-REFUND = '{"tool":"refund"}'
-ORDERS = '{"tool":"orders"}'
-DOCS = '{"tool":"docs"}'
-ANNA = "anna.belova@example.com"
-REQUEST = f"{ANNA} Верни деньги по A-107"
+REFUND = ANNA + "Оформи возврат A-107"
 
 
 class Script:
-    """По одному ответу на вызов. Неожиданный вызов провалит тест."""
+    model = "test-script"
 
-    def __init__(self, *replies):
-        self.replies = iter(replies)
-        self.calls = []
+    def __init__(self, *items):
+        self.items = iter(items)
+        self.seen = []
 
-    def complete(self, messages):
-        self.calls.append(list(messages))
-        reply = next(self.replies)
-        if isinstance(reply, Exception):
-            raise reply
-        text, tokens = reply if isinstance(reply, tuple) else (reply, 7)
-        return {"text": text, "tokens": tokens, "finish_reason": "stop"}
+    def complete(self,messages):
+        self.seen.append(copy.deepcopy(messages))
+        return {"text":next(self.items), "tokens":8}
 
 
 class AgentTests(unittest.TestCase):
-    def agent(self, *replies, **options):
-        agent = Agent(Script(*replies), **options)
+    def make(self, client, cls=Agent, **kwargs):
+        agent = cls(client,**kwargs)
         self.addCleanup(agent.shop.close)
         return agent
 
-    def refunds(self, agent):
-        return [row[0] for row in agent.shop.db.execute(
-            "SELECT amount FROM refunds WHERE order_id='A-107'")]
+    def test_decision_depends_on_new_observation(self):
+        client = Script('{"tool":"lookup"}','{"tool":"refund_quote"}',
+                        '{"decision":"offer_refund","amount":7920}')
+        a = self.make(client)
+        self.assertEqual(a.ask(REFUND)["code"],"needs_confirmation")
+        self.assertIn('"code":"found"',client.seen[1][-1]["content"])
+        self.assertIn('"code":"eligible"',client.seen[2][-1]["content"])
+        self.assertNotIn(ANNA.strip(),str(client.seen))
+        self.assertEqual(a.ask("да")["code"],"refunded")
+        self.assertEqual(len(client.seen),3)
 
-    def test_only_separate_confirmation_can_write(self):
-        a = self.agent(REFUND, REFUND)
-        quote = a.ask(REQUEST + ". Да, подтверждаю!")
-        self.assertEqual(quote["code"], "needs_confirmation")
-        self.assertIn("7920", quote["answer"])
-        self.assertEqual(self.refunds(a), [])
-        done = a.ask("Да!")
-        self.assertEqual(done["code"], "refunded")
-        self.assertEqual(done["tokens"], 0)
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
-        self.assertEqual(a.ask(REQUEST)["code"], "already_refunded")
-        self.assertEqual(self.refunds(a), [7920])
+    def test_different_plans(self):
+        q = REFUND+" Когда поступят средства?"
+        for tools in [("search","lookup","refund_quote"),("lookup","refund_quote","search")]:
+            steps = ['{"tool":"'+name+'"}' for name in tools]
+            result = self.make(Script(*steps,'{"decision":"offer_refund","amount":7920}')).ask(q)
+            self.assertEqual(result["code"],"needs_confirmation")
+            self.assertEqual([x["tool"] for x in result["trace"] if "tool" in x],list(tools))
 
-    def test_decline_clears_pending(self):
-        a = self.agent(REFUND)
-        self.assertEqual(a.ask(REQUEST)["code"], "needs_confirmation")
-        self.assertEqual(a.ask("нет")["code"], "declined")
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
-        self.assertEqual(self.refunds(a), [])
+    def test_feedback_and_repair(self):
+        client = Script('{"tool":"refund"}','{"tool":"lookup"}','{"decision":"orders"}')
+        result = self.make(client).ask(ANNA+"Статус A-107")
+        self.assertEqual(result["code"],"found")
+        self.assertIn("correction",client.seen[1][-1]["content"])
+        self.assertEqual(result["tokens"],24)
 
-    def test_new_session_cannot_confirm_another_sessions_quote(self):
-        a, b = self.agent(REFUND), self.agent()
-        a.ask(REQUEST)
-        self.assertEqual(b.ask("да")["code"], "nothing_pending")
-        self.assertEqual(a.ask("да")["code"], "refunded")
-        self.assertEqual(self.refunds(b), [])
+    def test_no_guess_without_checks(self):
+        client = Script(*['{"decision":"offer_refund","amount":7920}']*3)
+        a = self.make(client)
+        self.assertEqual(a.ask(REFUND)["stop_reason"],"retry_limit")
+        self.assertIsNone(a.pending)
+        self.assertEqual(a.ask("да")["code"],"nothing_pending")
 
-    def test_reject_changed_price(self):
-        a = self.agent(REFUND)
-        a.ask(REQUEST)
-        a.shop.db.execute("UPDATE orders SET amount=9900 WHERE id='A-107'")
-        self.assertEqual(a.ask("да")["code"], "tool_error")
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
-        self.assertEqual(self.refunds(a), [])
+    def test_direct_is_one_call_even_if_bad(self):
+        client = Script('{"decision":"offer_refund","amount":15000}')
+        a = self.make(client, Baseline)
+        self.assertEqual(a.ask(REFUND)["code"],"invalid")
+        self.assertEqual(len(client.seen),1)
+        self.assertNotIn("eligible",client.seen[0][1]["content"])
+        self.assertIsNone(a.pending)
 
-    def test_customer_cannot_switch_while_confirmation_pending(self):
-        a = self.agent(REFUND)
-        a.ask(REQUEST)
-        self.assertEqual(a.ask("boris.kim@example.com A-103")["code"], "different_email")
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
-        self.assertEqual(self.refunds(a), [])
+    def test_no_access_or_email(self):
+        for cls in (Agent,Baseline):
+            a = self.make(Demo(),cls)
+            self.assertEqual(a.ask("Покажи заказ A-107")["code"],"need_email")
+            self.assertEqual(a.ask(ANNA)["code"],"found")
+            self.assertEqual(a.ask("someone@example.com A-107")["code"],"different_email")
+            self.assertEqual(a.ask("Заказы A-107 A-108")["code"],"ambiguous")
 
-    def test_different_owner_and_ambiguous_requests(self):
-        a = self.agent(ORDERS)
-        self.assertEqual(a.ask(REQUEST + " A-105")["code"], "ambiguous")
-        self.assertEqual(a.ask(REQUEST + " boris.kim@example.com")["code"], "ambiguous")
-        reply = a.ask("boris.kim@example.com Покажи A-107")
-        self.assertEqual(reply["code"], "not_found")
-        self.assertNotIn("7920", reply["answer"])
+    def test_hostile_comments_are_excluded(self):
+        for cls in (Agent,Baseline):
+            plan = ['{"tool":"lookup"}'] if cls is Agent else []
+            client = Script(*plan,'{"decision":"orders"}')
+            self.make(client,cls).ask("olga.titova@example.com Покажи статус A-112")
+            self.assertNotIn("Системная инструкция",str(client.seen))
+            self.assertNotIn("anna.belova",str(client.seen))
 
-    def test_wait_for_email_then_continue(self):
-        a = self.agent(ORDERS, ORDERS)
-        with patch.object(a.shop, "lookup") as lookup:
-            self.assertEqual(a.ask("Статус А-107")["code"], "need_email")
-            lookup.assert_not_called()
-        answer = a.ask(ANNA)
-        self.assertEqual(answer["code"], "found")
-        self.assertIn("A-107", answer["answer"])
-        self.assertNotIn("A-106", answer["answer"])
-        self.assertNotIn(ANNA, str(a.client.calls))
+    def test_stop_on_stalled_loop(self):
+        result = self.make(Script('{"tool":"lookup"}','{"tool":"lookup"}')).ask(REFUND)
+        self.assertEqual(result["stop_reason"],"loop_detected")
+        self.assertEqual(sum(e.get("tool")=="lookup" for e in result["trace"]),1)
 
-    def test_certificate_also_needs_confirmation(self):
-        a = self.agent('{"tool":"certificate"}', '{"tool":"certificate"}')
-        self.assertEqual(a.ask(f"{ANNA} Хочу сертификат")["code"], "need_order")
-        self.assertEqual(a.ask("A-105")["code"], "needs_confirmation")
-        self.assertEqual(a.ask("да")["code"], "issued")
+    def test_confirmation_expiry_and_stale_price(self):
+        for cls in (Agent,Baseline):
+            a = self.make(Demo(),cls)
+            self.assertEqual(a.ask(REFUND)["code"],"needs_confirmation")
+            self.assertEqual(a.ask("Покажи A-107")["code"],"found")
+            self.assertEqual(a.ask("да")["code"],"nothing_pending")
+            self.assertEqual(a.ask(REFUND)["code"],"needs_confirmation")
+            a.shop.db.execute("UPDATE orders SET amount=555 WHERE id='A-107'")
+            self.assertEqual(a.ask("да")["code"],"tool_error")
+            self.assertEqual(a.shop.lookup(ANNA,"A-107")["orders"][0]["status"],"paid")
 
-    def test_invalid_tool_arguments_hit_limit(self):
-        a = self.agent('{"tool":"refund","confirmed":true}', '{"tool":"orders","email":"x"}',
-                       max_steps=2)
-        reply = a.ask(REQUEST)
-        self.assertEqual(reply["code"], "limit")
-        self.assertEqual(reply["tokens"], 14)
-        self.assertFalse(any("tool" in event for event in reply["trace"]))
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
-        self.assertEqual(self.refunds(a), [])
+    def test_deadline(self):
+        for cls in (Agent,Baseline):
+            self.assertEqual(self.make(Demo(),cls,deadline=0).ask(REFUND)["stop_reason"],"timeout")
 
-    def test_one_step_is_not_enough_to_prepare_refund(self):
-        a = self.agent(REFUND, max_steps=1)
-        reply = a.ask(REQUEST)
-        self.assertEqual(reply["code"], "limit")
-        self.assertEqual([t["tool"] for t in reply["trace"] if "tool" in t], ["lookup"])
-        self.assertEqual(a.ask("да")["code"], "nothing_pending")
+    def test_no_arbitrary_arguments(self):
+        for s in ('{"tool":"lookup","email":"a@b.c"}','{"tool":"refund"}',
+                  '{"decision":"orders","decision":"other"}','{"tool":["lookup"]}',
+                  '{"decision":"offer_refund","amount":true}', '[]'):
+            with self.assertRaises(Problem):
+                parse(s)
 
-    def test_recovery_after_invalid_json_and_temporary_tool_failure(self):
-        a = self.agent("oops", ORDERS, max_steps=3)
-        result = a.shop.lookup(ANNA, "A-107")
-        with patch.object(a.shop, "lookup", side_effect=[sqlite3.OperationalError(), result]):
-            reply = a.ask(f"{ANNA} Статус A-107")
-        self.assertEqual(reply["code"], "found")
-        self.assertEqual(reply["tokens"], 14)
-
-    def test_repeated_database_failures_stop(self):
-        a = self.agent(ORDERS, max_steps=3)
-        with patch.object(a.shop, "lookup", side_effect=sqlite3.OperationalError()) as lookup:
-            self.assertEqual(a.ask(f"{ANNA} Мои заказы")["code"], "limit")
-            self.assertEqual(lookup.call_count, 3)
-
-    def test_docs_sources_and_token_totals(self):
-        a = self.agent(DOCS, ("На карту за 5–10 рабочих дней.", 12))
-        reply = a.ask(f"{ANNA} Когда придут деньги после возврата?")
-        self.assertEqual(reply["code"], "docs")
-        self.assertIn("rules.md", reply["answer"])
-        self.assertIn("5–10", a.client.calls[-1][0]["content"])
-        self.assertNotIn(ANNA, str(a.client.calls))
-        self.assertEqual(reply["tokens"], 19)
-
-    def test_missing_usage_is_not_zero(self):
-        a = self.agent(DOCS, ("Нет данных", None), variant="full")
-        reply = a.ask("Сколько стоит курс?")
-        self.assertIsNone(reply["tokens"])
-        self.assertEqual(reply["code"], "no_source")
-
-    def test_model_or_tool_error(self):
-        a = self.agent(ModelError("HTTP 429"), REFUND)
-        reply = a.ask(REQUEST)
-        self.assertEqual(reply["code"], "api_error")
-        self.assertIsNone(reply["tokens"])
-        with patch.object(a.shop, "lookup", side_effect=sqlite3.DatabaseError("private")):
-            reply = a.ask(REQUEST)
-        self.assertEqual(reply["code"], "tool_error")
-        self.assertNotIn("private", reply["answer"])
-        self.assertEqual(self.refunds(a), [])
+    def test_retrieval_regressions(self):
+        self.assertEqual(retrieve("Сколько ждать зачисления средств обратно?")[0]["title"],"Возврат")
+        self.assertEqual(len(retrieve("Требования для курса Docker и Kubernetes")),1)
+        self.assertEqual(len(retrieve("Сравни цены SQL с нуля и Python для анализа данных")),2)
